@@ -6336,6 +6336,16 @@ channel_pins:
 #max_extrapolation: 0.1
 #   The maximum allowed distance, in mm, between the fit's zero-force
 #   intercept and the nearest actual fine-pass sample.
+#probe_retries: 2
+#   The number of extra attempts for a single probe (one physical tap)
+#   after a transient failure: an unreliable contact fit, a relief timeout,
+#   a missing-sample/board-comms error, or a board open/cleanup failure.
+#   Each retry starts from a clean, verified-safe state. "No contact within
+#   max_travel" is capped at one retry regardless of this setting, since a
+#   lost Z reference is a plausible cause and repeating an identical blind
+#   descent from a reference that might be silently wrong is the riskiest
+#   failure to retry at all. Sequencing errors, a force over
+#   force_safety_limit, and "board is shut down" are never retried.
 ```
 
 ## Board specific hardware support

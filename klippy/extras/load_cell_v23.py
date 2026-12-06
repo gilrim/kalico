@@ -6,7 +6,7 @@
 #
 # The K1-MAX-L_V23 leveling board (CH32V203 + 4x CS1237) runs Creality's own
 # Klipper build ("CTF_V1.0.0.16.20250320") with the prtouch_v3 command set. It
-# can't run Kalico firmware, and a Klipper `reset` parks it in an IAP
+# has no Kalico MCU port in this tree, and a Klipper `reset` parks it in an IAP
 # bootloader for ~60s, so it is not configured as an [mcu]. This module owns
 # its serial port instead, from a worker thread so the reactor never blocks.
 #
@@ -14,7 +14,8 @@
 # off, fine) reading the settled force after each step, and fit a line through
 # the fine steps past contact. The bed is compliant, so force rises linearly
 # with depth; the zero-force intercept of that line is the contact height.
-# Measured on a K1 Max: ~300 counts/um stiffness, 1.1um spread over 3 probes.
+# K1 Max verification on 2026-11-16: five-tap ranges 6.3-21.6um. See the
+# companion V23 verification record for conditions and historical results.
 #
 # Protocol reconstructed from Creality's prtouch_v3_wrapper (X2000E firmware
 # V1.1.0.27) and the board's data dictionary.
@@ -23,13 +24,15 @@ import json
 import logging
 import math
 import queue
-import re
+import statistics
 import threading
 import time
 import zlib
 from collections import deque
 
 import serial
+
+from klippy import msgproto
 
 MSG_MIN, MSG_MAX, MSG_SYNC = 5, 64, 0x7E
 IDENTIFY_CHUNK = 40
@@ -39,7 +42,6 @@ DEFAULT_CFG_REGS = 60
 ACQ_MS_FAST, ACQ_MS_SLOW = 0.78125, 1.5625
 DEAD_MS = 128
 DISCARD_SAMPLES = 20  # first samples after start can read doubled
-CONFIG_CRC = 0x7623  # finalize_config crc, to recognise our own config
 CHANNELS_MAX = 4
 # Sanity floor for a measurement window: the real per-channel sample rate is
 # serial-link-limited, not the configured acq rate (observed ~650-680/s vs a
@@ -53,10 +55,18 @@ MIN_SAMPLES_PER_MEASUREMENT = 5
 # directly as the unloaded threshold let up to that much residual bias into
 # the tare -- on a ~220 counts/um bed, enough to measurably shift contact.
 BACKOFF_RELIEVED_FRACTION = 0.25
+BASELINE_READINGS = 5
+CLOCK_SYNC_INTERVAL = 5.0
+# Conservative frequency uncertainty between clock queries (1000 ppm).
+CLOCK_DRIFT = 0.001
 # A gap this large between drain cycles means the worker fell behind, not
-# just normal jitter around the ~0.05s poll cadence while streaming; samples
+# just normal jitter around the short poll cadence while streaming; samples
 # read right after it are dropped rather than trusted as fresh.
 DRAIN_STALL_THRESHOLD = 0.2
+# Publish decoded samples promptly: a 50ms collection batch consumed one
+# third of the freshness window before the worker exposed any of its data.
+DRAIN_INTERVAL = 0.01
+SAMPLE_HISTORY_LIMIT = 20000
 MEASUREMENT_RETRY_INTERVAL = 0.02
 
 
@@ -78,32 +88,17 @@ def crc16(data):
 
 def encode_vlq(v):
     out = []
-    if not -(1 << 26) <= v < (3 << 26):
-        out.append((v >> 28) & 0x7F | 0x80)
-    if not -(1 << 19) <= v < (3 << 19):
-        out.append((v >> 21) & 0x7F | 0x80)
-    if not -(1 << 12) <= v < (3 << 12):
-        out.append((v >> 14) & 0x7F | 0x80)
-    if not -(1 << 5) <= v < (3 << 5):
-        out.append((v >> 7) & 0x7F | 0x80)
-    out.append(v & 0x7F)
+    msgproto.PT_int32().encode(out, v)
     return bytes(out)
 
 
 def decode_vlq(buf, pos):
-    c = buf[pos]
-    pos += 1
-    v = c & 0x7F
-    if c & 0x60 == 0x60:
-        v |= -0x20
-    while c & 0x80:
-        c = buf[pos]
-        pos += 1
-        v = (v << 7) | (c & 0x7F)
-    return v, pos
+    return msgproto.PT_int32().parse(buf, pos)
 
 
 def build_block(seq, payload):
+    if len(payload) > MSG_MAX - MSG_MIN:
+        raise ValueError("board command exceeds frame size")
     blk = bytes([len(payload) + MSG_MIN, 0x10 | (seq & 0x0F)]) + payload
     c = crc16(blk)
     return blk + bytes([c >> 8, c & 0xFF, MSG_SYNC])
@@ -120,7 +115,11 @@ def split_blocks(buf):
         if len(buf) < n:
             break
         blk = buf[:n]
-        if blk[-1] == MSG_SYNC and crc16(blk[:-3]) == (blk[-3] << 8 | blk[-2]):
+        if (
+            blk[1] & 0xF0 == 0x10
+            and blk[-1] == MSG_SYNC
+            and crc16(blk[:-3]) == (blk[-3] << 8 | blk[-2])
+        ):
             payloads.append(blk[2:-3])
             seqs.append(blk[1] & 0x0F)
             buf = buf[n:]
@@ -129,82 +128,47 @@ def split_blocks(buf):
     return payloads, seqs, buf
 
 
-WIDTHS = {"%c": (8, False), "%hu": (16, False), "%hi": (16, True)}
-WIDTHS.update({"%u": (32, False), "%i": (32, True)})
-
-
-def fix_width(v, fmt):
-    bits, signed = WIDTHS.get(fmt, (32, True))
-    v &= (1 << bits) - 1
-    return v - (1 << bits) if signed and v >> (bits - 1) else v
-
-
-def parse_format(fmt):
-    parts = fmt.split()
-    return parts[0], [p.split("=", 1) for p in parts[1:]]
-
-
-def parse_output(fmt):
-    # printf-style debug text ("Timer too close waketime = %u,..."): the
-    # params are just the % conversions, in order
-    convs = re.findall(r"%[-0-9.*]*[a-z]+", fmt)
-    return fmt, [("arg%d" % i, c) for i, c in enumerate(convs)]
-
-
 class MessageParser:
+    """Use Kalico's dictionary, enum, VLQ and message-format implementation.
+
+    The small framing layer above retains the native CRC hot path needed on
+    x2000 hosts; it does not change msgproto globally.
+    """
+
     def __init__(self, dictionary):
         self.dictionary = dictionary
-        self.commands = {}
-        self.responses = {}
-        for fmt, msgid in dictionary.get("commands", {}).items():
-            name, params = parse_format(fmt)
-            self.commands[name] = (msgid, params)
-        for fmt, msgid in dictionary.get("responses", {}).items():
-            self.responses[msgid] = parse_format(fmt)
-        for fmt, msgid in dictionary.get("output", {}).items():
-            self.responses[msgid] = parse_output(fmt)
+        self.parser = msgproto.MessageParser()
+        self.parser.process_identify(
+            json.dumps(dict({"commands": {}, "responses": {}}, **dictionary)),
+            decompress=False,
+        )
+        self.commands = {
+            fmt.split()[0] for fmt in dictionary.get("commands", {})
+        }
 
     def pin(self, name):
-        ranges = self.dictionary.get("enumerations", {}).get("pin", {})
-        for base, (start, count) in ranges.items():
-            port, first = base[:-1], int(base[-1])
-            num = name[len(port) :]
-            if name.startswith(port) and num.isdigit():
-                idx = int(num) - first
-                if 0 <= idx < count:
-                    return start + idx
-        raise ValueError(f"unknown pin {name}")
+        try:
+            return self.parser.get_enumerations()["pin"][name]
+        except KeyError:
+            raise ValueError(f"unknown pin {name}")
 
     def encode(self, name, **args):
         if name not in self.commands:
             raise ValueError(f"board firmware has no '{name}' command")
-        msgid, params = self.commands[name]
-        out = encode_vlq(msgid)
-        for pname, fmt in params:
-            v = args[pname]
-            if "s" in fmt:
-                out += encode_vlq(len(v)) + bytes(v)
-            else:
-                out += encode_vlq(int(v))
-        return out
+        fmt = self.parser.messages_by_name[name]
+        return bytes(fmt.encode_by_name(**args))
 
     def decode(self, payload):
         msgs, pos = [], 0
         while pos < len(payload):
-            msgid, pos = decode_vlq(payload, pos)
-            if msgid not in self.responses:
-                break
-            name, params = self.responses[msgid]
-            vals = {}
-            for pname, fmt in params:
-                if "s" in fmt:
-                    ln, pos = decode_vlq(payload, pos)
-                    vals[pname] = bytes(payload[pos : pos + ln])
-                    pos += ln
-                else:
-                    v, pos = decode_vlq(payload, pos)
-                    vals[pname] = fix_width(v, fmt)
-            msgs.append((name, vals))
+            msgid, _ = decode_vlq(payload, pos)
+            fmt = self.parser.messages_by_id.get(msgid)
+            if fmt is None:
+                raise ValueError("unknown board response %d" % msgid)
+            vals, pos = fmt.parse(payload, pos)
+            if pos > len(payload):
+                raise ValueError("truncated board response")
+            msgs.append((fmt.name, vals))
         return msgs
 
 
@@ -218,10 +182,67 @@ def unzip_data(data, signed):
     for i in range(n):
         code = data[ptr - ((i >> 2) + 1)] >> ((i & 3) << 1)
         v_len = 1 + (code & 3)
+        if idx + v_len > len(data):
+            raise ValueError("truncated pressure sample packet")
         v = int.from_bytes(data[idx : idx + v_len], "little", signed=True)
         out.append(v + (out[-1] if out else 0))
         idx += v_len
     return out if signed else [v & 0xFFFFFFFF for v in out]
+
+
+def board_config(parser, probe):
+    commands = [parser.encode("allocate_oids", count=1)]
+    for idx, (clk, sdo) in enumerate(probe.channel_pins):
+        commands.append(
+            parser.encode(
+                "config_prtouch_pres",
+                oid=0,
+                idx=idx,
+                swp_pin=probe.swap_pin,
+                clk_pin=clk,
+                sdo_pin=sdo,
+            )
+        )
+    # Fingerprint the exact ordered wire configuration, with a schema tag.
+    crc = (
+        zlib.crc32(
+            b"load_cell_v23:1\0"
+            + b"".join(bytes([len(cmd)]) + cmd for cmd in commands)
+        )
+        & 0xFFFFFFFF
+    )
+    return commands, crc
+
+
+class BoardClock:
+    """Lower bounds on acquisition time from MCU clock queries.
+
+    A queried clock is sampled after the request was sent. Using send time
+    and allowing clock drift makes the estimate conservative even if the
+    response or sample was buffered. Never anchor samples to their arrival.
+    """
+
+    def __init__(self, freq):
+        self.freq = freq
+        self.tick = self.sent = None
+
+    def update(self, tick, sent):
+        self.tick, self.sent = tick, sent
+
+    def sample_time(self, tick, received):
+        if (
+            self.sent is None
+            or received - self.sent > CLOCK_SYNC_INTERVAL + 1.0
+        ):
+            raise ValueError("board sample clock is stale")
+        delta = ((tick - self.tick + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+        rate = self.freq * (
+            1.0 + CLOCK_DRIFT if delta >= 0 else 1.0 - CLOCK_DRIFT
+        )
+        timestamp = self.sent + delta / rate
+        if timestamp > received:
+            raise ValueError("board sample clock moved unexpectedly")
+        return timestamp
 
 
 def fit_contact(points, fit_min):
@@ -245,28 +266,49 @@ def fit_contact(points, fit_min):
     return mz - mf / slope, -slope, n, error / -slope
 
 
-def resolve_backoff(measure_force, step, size, max_back, fit_min_force):
+def resolve_backoff(
+    measure_force, step, size, max_back, fit_min_force, clearance=None
+):
     """Step back (via step(dz), dz > 0) in increments of `size` (the last one
     clipped to `max_back`) until force relieves to `fit_min_force` or
     `max_back` is used up; return the force actually reached.
 
     The bed is compliant, so a single fixed backoff isn't always enough to
-    clear contact on a stiffer bed, and re-taring while still loaded biases
+    clear contact on a softer bed, and re-taring while still loaded biases
     the whole fit by the residual force. The caller decides whether the
     returned force means it's safe to re-tare.
     """
     moved = 0.0
     force = measure_force()
-    while force > fit_min_force and moved < max_back - 1.0e-9:
+    while True:
+        if abs(force) <= fit_min_force or moved >= max_back - 1.0e-9:
+            # A single noisy reading must not decide whether contact relieved.
+            force = statistics.median([force, measure_force(), measure_force()])
+            if abs(force) <= fit_min_force:
+                # Gain physical clearance before re-taring, rather than
+                # absorbing the allowed noise band as residual contact load.
+                if moved < max_back - 1.0e-9:
+                    dz = min(
+                        size if clearance is None else clearance,
+                        max_back - moved,
+                    )
+                    step(dz)
+                    moved += dz
+                    force = statistics.median(
+                        [measure_force() for _ in range(3)]
+                    )
+                if abs(force) <= fit_min_force:
+                    return force
+        if moved >= max_back - 1.0e-9:
+            return force
         dz = min(size, max_back - moved)
         step(dz)
         moved += dz
         force = measure_force()
-    return force
 
 
 class BoardLink:
-    """Blocking serial session with the board. Only used from the worker."""
+    """Stop-and-wait Klipper transport, owned only by the worker thread."""
 
     def __init__(self, port, baud, check_active):
         self.check_active = check_active
@@ -277,94 +319,188 @@ class BoardLink:
         self.mcu_seq = None
         self.buf = b""
         self.pending = deque()
-        self.parser = None
-        try:
-            self.check_active()
-            self.ser.write(bytes([MSG_SYNC]) * 3)
-            time.sleep(0.05)
-            self.ser.reset_input_buffer()
-        except Exception:
-            self.ser.close()
-            raise
+        self.uncertain = True
+        self.last_query_sent = None
+        self.parser = MessageParser(
+            {
+                "commands": {"identify offset=%u count=%c": 1},
+                "responses": {"identify_response offset=%u data=%.*s": 0},
+            }
+        )
 
     def close(self):
         self.ser.close()
 
-    def send(self, payload):
-        self.check_active()
-        self.ser.write(build_block(self.seq, payload))
-        self.seq += 1
-
-    def read_payloads(self, timeout):
+    def read_frames(self, timeout):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             self.check_active()
             while self.pending:
-                yield self.pending.popleft()
-            self.buf += self.ser.read(max(256, self.ser.in_waiting))
+                payload, seq, received = self.pending.popleft()
+                self.mcu_seq = seq
+                yield payload, seq, received
+            self.buf += self.ser.read(max(1, self.ser.in_waiting))
+            received = time.monotonic()
             payloads, seqs, self.buf = split_blocks(self.buf)
-            if seqs:
-                self.mcu_seq = seqs[-1]
-            # Keep unconsumed replies if a query returns from this generator.
-            self.pending.extend(p for p in payloads if p)
+            self.pending.extend(
+                (p, seq, received) for p, seq in zip(payloads, seqs)
+            )
             while self.pending:
-                yield self.pending.popleft()
+                payload, seq, received = self.pending.popleft()
+                self.mcu_seq = seq
+                yield payload, seq, received
 
-    def resync(self):
-        # The board keeps its sequence counter across sessions and nak's a
-        # stale one; adopt the sequence it last asked for.
-        if self.mcu_seq is not None:
-            self.seq = self.mcu_seq
+    def read_payloads(self, timeout):
+        for payload, seq, received in self.read_frames(timeout):
+            if payload:
+                yield payload
 
-    def identify(self, tries=4):
-        for _ in range(tries):
-            data, offset = b"", 0
-            while True:
-                self.send(
-                    encode_vlq(1)
-                    + encode_vlq(offset)
-                    + encode_vlq(IDENTIFY_CHUNK)
-                )
-                chunk = None
-                for p in self.read_payloads(0.5):
-                    try:
-                        msgid, pos = decode_vlq(p, 0)
-                        if msgid != 0:
-                            continue
-                        roffset, pos = decode_vlq(p, pos)
-                        ln, pos = decode_vlq(p, pos)
-                    except IndexError:
-                        continue
-                    if roffset == offset:
-                        chunk = p[pos : pos + ln]
-                        break
-                if chunk is None:
-                    break
-                if not chunk:
-                    self.parser = MessageParser(
-                        json.loads(zlib.decompress(data))
-                    )
-                    return self.parser
-                data += chunk
-                offset += len(chunk)
-            self.ser.write(bytes([MSG_SYNC]) * 3)
-            time.sleep(0.1)
-            self.resync()
-        raise serial.SerialException("no identify response from board")
+    def synchronize(self):
+        # An empty frame has no side effects even if our sequence is stale.
+        # Only this explicit connection/recovery boundary adopts a MCU seq.
+        self.check_active()
+        self.pending.clear()
+        self.buf = b""
+        self.ser.reset_input_buffer()
+        for _ in range(3):
+            self.ser.write(bytes([MSG_SYNC]) * 3 + build_block(self.seq, b""))
+            for payload, seq, received in self.read_frames(0.3):
+                if not payload:
+                    self.seq = seq
+                    self.uncertain = False
+                    return
+        raise serial.SerialException("no board sequence acknowledgement")
 
-    def query(self, name, want, tries=3, timeout=1.0, **args):
-        for _ in range(tries):
-            self.send(self.parser.encode(name, **args))
-            for p in self.read_payloads(timeout):
-                try:
-                    msgs = self.parser.decode(p)
-                except IndexError:
+    def _transaction(
+        self,
+        payload,
+        want=None,
+        match=None,
+        tries=3,
+        timeout=0.5,
+        retry_read=False,
+    ):
+        if self.uncertain:
+            raise serial.SerialException(
+                "board sequence is uncertain; reconnect"
+            )
+        self.pending.clear()
+        frame = build_block(self.seq, payload)
+        expected = (self.seq + 1) & 15
+        self.uncertain = True
+        self.last_query_sent = time.monotonic()
+        for attempt in range(tries):
+            self.check_active()
+            if attempt and retry_read and not self.uncertain:
+                # Acknowledged read with a missing reply: a new read is safe.
+                # Only get_clock opts in. Start/stop/configuration retries
+                # retain their original frame and cannot run twice.
+                frame = build_block(self.seq, payload)
+                expected = (self.seq + 1) & 15
+                self.uncertain = True
+                self.last_query_sent = time.monotonic()
+            # Retransmit identical bytes. An accepted command must NEVER
+            # be retried under the next sequence after losing its response.
+            self.ser.write(frame)
+            for reply, seq, received in self.read_frames(timeout):
+                if seq != expected:
                     continue
-                for mname, vals in msgs:
-                    if mname == want:
+                self.seq = expected
+                self.uncertain = False
+                try:
+                    messages = self.parser.decode(reply)
+                except (IndexError, ValueError):
+                    continue
+                for name, vals in messages:
+                    if name in ("shutdown", "is_shutdown"):
+                        raise serial.SerialException(
+                            "board is shut down: %s" % vals
+                        )
+                    if name == want and (match is None or match(vals)):
+                        if name == "ack_prtouch" and vals["err"]:
+                            raise serial.SerialException(
+                                "board rejected command: %s" % vals
+                            )
                         return vals
-            self.resync()
-        raise serial.SerialException(f"no '{want}' reply to '{name}'")
+                if want is None:
+                    return
+        raise serial.SerialException(
+            "no %s from board" % (want or "acknowledgement")
+        )
+
+    def send(self, payload):
+        return self._transaction(payload)
+
+    def query(self, name, want, tries=3, timeout=0.5, match=None, **args):
+        if "oid" in args:
+            predicate = match
+
+            def match(vals):
+                return vals.get("oid") == args["oid"] and (
+                    predicate is None or predicate(vals)
+                )
+
+        return self._transaction(
+            self.parser.encode(name, **args),
+            want,
+            match,
+            tries,
+            timeout,
+            retry_read=name == "get_clock",
+        )
+
+    def identify(self):
+        self.synchronize()
+        data = bytearray()
+        while True:
+            offset = len(data)
+            reply = self.query(
+                "identify",
+                "identify_response",
+                match=lambda vals: vals["offset"] == offset,
+                offset=offset,
+                count=IDENTIFY_CHUNK,
+            )
+            chunk = reply["data"]
+            if not chunk:
+                self.parser = MessageParser(json.loads(zlib.decompress(data)))
+                return self.parser
+            data.extend(chunk)
+            if len(data) > 65536:
+                raise serial.SerialException(
+                    "board dictionary exceeds size limit"
+                )
+
+    def stop_on_close(self):
+        # Cancellation must not suppress cleanup, nor may cleanup wait
+        # indefinitely on a dead link. A new empty-frame sync handles an
+        # uncertain start/stop sequence without repeating either command.
+        deadline = time.monotonic() + 1.5
+        original_check = self.check_active
+
+        def check_cleanup():
+            if time.monotonic() >= deadline:
+                raise serial.SerialException("board cleanup timed out")
+
+        self.check_active = check_cleanup
+        try:
+            self.synchronize()
+            self.query("stop_prtouch_pres", "ack_prtouch", oid=0, sta_swap=1)
+            self.verify_idle()
+        finally:
+            self.check_active = original_check
+
+    def verify_idle(self):
+        deadline = time.monotonic() + 1.0
+        quiet_since = time.monotonic()
+        while time.monotonic() < deadline:
+            for payload, seq, received in self.read_frames(0.05):
+                for name, vals in self.parser.decode(payload):
+                    if name == "resault_prtouch_pres":
+                        quiet_since = received
+            if time.monotonic() - quiet_since >= 0.2:
+                return
+        raise serial.SerialException("board still streaming after stop")
 
 
 ######################################################################
@@ -381,6 +517,25 @@ class _Request:
         self.cancelled = threading.Event()
 
 
+class BoardConfigTimeout(serial.SerialException):
+    """The board did not return a configuration response."""
+
+
+class _RetryableProbeError(Exception):
+    """A per-tap failure worth retrying from a clean state (bad fit, relief
+    timeout, comms dropout, board open failure). Never escapes run_probe():
+    it always becomes a gcmd.error, either on a later successful attempt's
+    absence or once the retry budget is exhausted."""
+
+
+class _NoContactRetryable(_RetryableProbeError):
+    """Like _RetryableProbeError, but capped at one retry regardless of the
+    shared probe_retries budget: a lost Z reference, not just board/sensor
+    noise, is a plausible cause, and blindly repeating an identical descent
+    from a reference that might be silently wrong is the riskiest failure
+    in this set to retry at all."""
+
+
 class BoardWorker(threading.Thread):
     def __init__(self, probe):
         super().__init__(daemon=True)
@@ -392,10 +547,14 @@ class BoardWorker(threading.Thread):
         self.streaming = False  # drain loop should keep reading
         self.board_streaming = False  # the MCU may still be emitting samples
         self.lock = threading.Lock()
-        self.samples = [[] for _ in range(CHANNELS_MAX)]
+        self.samples = [
+            deque(maxlen=SAMPLE_HISTORY_LIMIT) for _ in range(CHANNELS_MAX)
+        ]
         self.seen = [0] * CHANNELS_MAX
         self.acq_period = None
         self.last_drain = None
+        self.clock = None
+        self.last_clock_sync = None
 
     def check_active(self):
         req = self.active
@@ -457,9 +616,8 @@ class BoardWorker(threading.Thread):
         # which case this call still starts on time but returns a backlog
         # anyway. So decode everything first, without acting on it, and only
         # decide whether to trust it once this cycle's own total elapsed
-        # time is known -- backdating within a batch (see _add_samples) only
-        # accounts for the batch's own span, not time spent stalled before
-        # or during the read that produced it.
+        # time is known. Clock mapping is refreshed periodically; discarding
+        # stalled reads also avoids interpreting a long backlog across wraps.
         gapped = (
             self.last_drain is not None
             and start - self.last_drain > DRAIN_STALL_THRESHOLD
@@ -467,10 +625,23 @@ class BoardWorker(threading.Thread):
         self.last_drain = start
         collected = []
         try:
-            for p in self.link.read_payloads(0.05):
+            if start - self.last_clock_sync >= CLOCK_SYNC_INTERVAL:
                 try:
-                    collected.append(self.link.parser.decode(p))
-                except IndexError:
+                    self._sync_clock()
+                except serial.SerialException:
+                    raise
+                except (KeyError, ValueError, TypeError):
+                    # A malformed response (not a transport failure, which
+                    # the SerialException above already covers) must not
+                    # kill the worker thread outright -- skip this sync and
+                    # retry on the next interval.
+                    logging.exception(
+                        "load_cell_v23: malformed clock response, skipping sync"
+                    )
+            for p, seq, received in self.link.read_frames(DRAIN_INTERVAL):
+                try:
+                    collected.append((received, self.link.parser.decode(p)))
+                except (IndexError, ValueError):
                     continue
         except serial.SerialException:
             logging.exception("load_cell_v23: board link lost while streaming")
@@ -480,42 +651,50 @@ class BoardWorker(threading.Thread):
             self.streaming = False
             return
         stalled = gapped or (time.monotonic() - start > DRAIN_STALL_THRESHOLD)
-        for msgs in collected:
+        for received, msgs in collected:
             for name, vals in msgs:
-                if " " in name:  # board debug output
+                if name == "#output":
                     logging.info("load_cell_v23: board says %s %s", name, vals)
+                if name in ("shutdown", "is_shutdown"):
+                    logging.error("load_cell_v23: board shutdown: %s", vals)
+                    self.streaming = False
+                    return
                 if name != "resault_prtouch_pres" or stalled:
                     continue
                 # One bad packet must not end the worker thread
                 try:
-                    self._add_samples(vals)
+                    self._add_samples(vals, received)
                 except (IndexError, KeyError, ValueError):
                     logging.exception("load_cell_v23: bad sample packet")
 
-    def _add_samples(self, vals):
+    def _sync_clock(self):
+        # Bound interruption of acquisition when one read response is lost.
+        # Reissuing this side-effect-free query is safe after its transport
+        # acknowledgement; the timestamp anchor uses the successful read.
+        vals = self.link.query("get_clock", "clock", timeout=0.05)
+        self.clock.update(vals["clock"], self.link.last_query_sent)
+        self.last_clock_sync = time.monotonic()
+
+    def _add_samples(self, vals, received):
         ch = vals["ch"]
-        if ch >= CHANNELS_MAX:
+        if not 0 <= ch < CHANNELS_MAX:
             return
         datas = unzip_data(vals["datas"], True)
+        ticks = unzip_data(vals["ticks"], False)
+        if len(ticks) != len(datas):
+            raise ValueError("pressure timestamps and samples differ in length")
         skip = max(0, DISCARD_SAMPLES - self.seen[ch])
         self.seen[ch] += len(datas)
-        kept = datas[skip:]
-        n = len(kept)
-        # Timestamp each sample by its acquisition offset *within this
-        # batch*, counting back from receipt time for the last one, instead
-        # of giving the whole batch the same receipt timestamp: after a
-        # serial backlog, a batch read late can span real acquisition time
-        # the host never saw, and the older samples in it would otherwise
-        # look as fresh as the most recent one. Anchoring to receipt time
-        # per batch (rather than a running clock from stream start) avoids
-        # that estimate drifting from wall time over a long session.
-        now = time.monotonic()
+        kept = [
+            (self.clock.sample_time(t, received), d)
+            for t, d in zip(ticks[skip:], datas[skip:])
+        ]
         with self.lock:
-            self.samples[ch].extend(
-                (now - (n - 1 - i) * self.acq_period, d)
-                for i, d in enumerate(kept)
-            )
-            del self.samples[ch][:-20000]
+            # A conservative resync can move the lower time bound backwards.
+            # Drop that overlap rather than admit out-of-order/stale samples.
+            for t, value in kept:
+                if not self.samples[ch] or t > self.samples[ch][-1][0]:
+                    self.samples[ch].append((t, value))
 
     def channel_measurement(self, since, channels, min_samples, window=None):
         # A packet's sample count is one byte. Its backdated timestamps can
@@ -533,7 +712,7 @@ class BoardWorker(threading.Thread):
             for values in self.samples[:channels]:
                 newest.append(None if not values else values[-1][0])
                 if window is None or overlap is None:
-                    snapshots.append(values[:])
+                    snapshots.append(list(values))
                     continue
                 recent = []
                 for t, value in reversed(values):
@@ -571,39 +750,80 @@ class BoardWorker(threading.Thread):
         return self.channel_measurement(since, channels, min_samples)[0]
 
     # Requests (run on the worker thread)
+    def open_and_start_with_retry(self):
+        # Retry only a missing config response, before taking any measurements
+        # or moving into contact. open_and_start closes a failed session first.
+        for attempt in range(3):
+            self.check_active()
+            try:
+                return self.open_and_start()
+            except BoardConfigTimeout:
+                if attempt == 2:
+                    raise
+                logging.warning(
+                    "load_cell_v23: no config from board; reconnecting "
+                    "(attempt %d of 3)", attempt + 2
+                )
+                time.sleep(0.5)
+
+    @staticmethod
+    def _get_config(link):
+        try:
+            return link.query("get_config", "config")
+        except serial.SerialException as exc:
+            if str(exc) == "no config from board":
+                raise BoardConfigTimeout(str(exc)) from exc
+            raise
+
     def open_and_start(self):
         p = self.probe
-        self.link = link = BoardLink(p.serial_port, p.baud, self.check_active)
+        reused = self.link is not None
+        if not reused:
+            self.link = BoardLink(p.serial_port, p.baud, self.check_active)
+        link = self.link
         try:
-            parser = link.identify()
-            cfg = link.query("get_config", "config")
-            if cfg["is_config"] and cfg["crc"] != CONFIG_CRC:
+            parser = link.parser if reused else link.identify()
+            commands, config_crc = board_config(parser, p)
+            cfg = self._get_config(link)
+            if cfg["is_shutdown"]:
                 raise serial.SerialException(
-                    "board configured by something else (crc=%d); power"
-                    " cycle it" % (cfg["crc"],)
+                    "board is shut down; power cycle it"
+                )
+            if reused and not cfg["is_config"]:
+                raise serial.SerialException(
+                    "board reset; reconnect to identify its firmware"
+                )
+            if cfg["is_config"] and cfg["crc"] != config_crc:
+                raise serial.SerialException(
+                    "board configuration differs (crc=%d, expected=%d); power"
+                    " cycle it to apply these pins/channels"
+                    % (cfg["crc"], config_crc)
                 )
             if not cfg["is_config"]:
-                swap = parser.pin(p.swap_pin)
-                link.send(parser.encode("allocate_oids", count=1))
-                for idx, (clk, sdo) in enumerate(p.channel_pins):
-                    link.send(
-                        parser.encode(
-                            "config_prtouch_pres",
-                            oid=0,
-                            idx=idx,
-                            swp_pin=swap,
-                            clk_pin=parser.pin(clk),
-                            sdo_pin=parser.pin(sdo),
-                        )
+                for command in commands:
+                    link.send(command)
+                link.send(parser.encode("finalize_config", crc=config_crc))
+                cfg = self._get_config(link)
+                if (
+                    not cfg["is_config"]
+                    or cfg["crc"] != config_crc
+                    or cfg["is_shutdown"]
+                ):
+                    raise serial.SerialException(
+                        "board configuration verification failed"
                     )
-                link.send(parser.encode("finalize_config", crc=CONFIG_CRC))
-                time.sleep(0.2)
             freq = parser.dictionary["config"]["CLOCK_FREQ"]
+            self.clock = BoardClock(freq)
+            self._sync_clock()
             acq_ms = ACQ_MS_FAST if p.cfg_regs & 0x30 == 0x30 else ACQ_MS_SLOW
             self.acq_period = acq_ms / 1000.0
             with self.lock:
-                self.samples = [[] for _ in range(CHANNELS_MAX)]
+                self.samples = [
+                    deque(maxlen=SAMPLE_HISTORY_LIMIT)
+                    for _ in range(CHANNELS_MAX)
+                ]
             self.seen = [0] * CHANNELS_MAX
+            self.last_drain = None
             # Set before sending: if the MCU gets this but its ack is lost,
             # or the request is cancelled waiting for it, the board may
             # still be streaming even though this call ends up raising.
@@ -629,7 +849,7 @@ class BoardWorker(threading.Thread):
             self.close()
             raise
 
-    def stop_and_close(self):
+    def stop_and_close(self, keep_open=False):
         if self.link is None:
             return
         self.streaming = False
@@ -637,8 +857,12 @@ class BoardWorker(threading.Thread):
             self.link.query(
                 "stop_prtouch_pres", "ack_prtouch", oid=0, sta_swap=1
             )
+            self.link.verify_idle()
             self.board_streaming = False
-        finally:
+        except Exception:
+            self.close()
+            raise
+        if not keep_open:
             self.close()
 
     def close(self):
@@ -653,19 +877,10 @@ class BoardWorker(threading.Thread):
                 and self.board_streaming
                 and link.parser is not None
             ):
-                # Never leave the board streaming: identify can't find its
-                # reply among the sample frames, so the next session
-                # couldn't connect. Fire and forget, this may run while the
-                # worker is exiting.
+                # Make a bounded, acknowledged stop attempt even when the
+                # active request was cancelled or its sequence is uncertain.
                 try:
-                    link.ser.write(
-                        build_block(
-                            link.seq,
-                            link.parser.encode(
-                                "stop_prtouch_pres", oid=0, sta_swap=1
-                            ),
-                        )
-                    )
+                    link.stop_on_close()
                 except Exception:
                     logging.exception("load_cell_v23: stopping stream on close")
                 finally:
@@ -697,7 +912,9 @@ class V23LoadCell:
         self.swap_pin = config.get("swap_pin")
         pairs = [p.strip() for p in config.get("channel_pins").split(",")]
         try:
-            self.channel_pins = [tuple(p.split(":")) for p in pairs if p]
+            self.channel_pins = [
+                tuple(pin.strip() for pin in p.split(":")) for p in pairs if p
+            ]
         except ValueError:
             raise config.error("load_cell_v23: channel_pins are clk:sdo pairs")
         if not 1 <= len(self.channel_pins) <= CHANNELS_MAX or any(
@@ -706,7 +923,9 @@ class V23LoadCell:
             raise config.error(
                 "load_cell_v23: channel_pins needs 1 to 4 clk:sdo pin pairs"
             )
-        self.cfg_regs = config.getint("cfg_regs", DEFAULT_CFG_REGS, minval=0)
+        self.cfg_regs = config.getint(
+            "cfg_regs", DEFAULT_CFG_REGS, minval=0, maxval=255
+        )
         self.z_offset = config.getfloat("z_offset", 0.0)
         self.coarse_step = config.getfloat("coarse_step", 0.05, above=0.0)
         self.fine_step = config.getfloat("fine_step", 0.01, above=0.0)
@@ -736,6 +955,11 @@ class V23LoadCell:
         self.max_extrapolation = config.getfloat(
             "max_extrapolation", 0.1, above=0.0
         )
+        # Bounded automatic retry for transient per-tap failures (bad fit,
+        # relief timeout, comms dropout, board open failure): up to this many
+        # extra attempts before giving up, added 2026-12-06 after production
+        # prints needed manual retries for exactly these failure modes.
+        self.probe_retries = config.getint("probe_retries", 2, minval=0)
         self.last_z_result = None
         self.last_home_z_result = None
         self.last_stiffness = None
@@ -852,8 +1076,8 @@ class V23LoadCell:
                 % (ch, count, "none" if age is None else "%.3fs" % age)
                 for ch, (count, age) in enumerate(coverage)
             )
-        raise self.gcode.error(
-            "load_cell_v23: no fresh samples within %.3fs (window %.3fs): %s"
+        raise _RetryableProbeError(
+            "no fresh samples within %.3fs (window %.3fs): %s"
             % (self.sample_timeout, self.sample_time, detail)
         )
 
@@ -863,22 +1087,84 @@ class V23LoadCell:
         return -sum(m - t for m, t in zip(means, tare))
 
     def _start(self):
-        version = self._call(self.worker.open_and_start)
+        # Macro moves are queued: get_position() already reports their final
+        # destination while the printer may still be moving. Complete them
+        # before acquisition/tare, including the initial accuracy-test descent
+        # and a diagnostic issued immediately after the nozzle wipe.
+        self.printer.lookup_object("toolhead").wait_moves()
+        try:
+            version = self._call(
+                self.worker.open_and_start_with_retry, timeout=40.0
+            )
+        except self.gcode.error as e:
+            # "board is shut down; power cycle it" needs a human; everything
+            # else here (disconnected worker, request timeout, a config
+            # handshake that exhausted its own internal retries) is worth
+            # one more attempt from run_probe()'s retry wrapper.
+            if "power cycle it" in str(e):
+                raise
+            raise _RetryableProbeError(str(e)) from e
         logging.info("load_cell_v23: streaming from %s", version)
         self._pause(0.3)
 
     def _stop(self):
         try:
-            self._call(self.worker.stop_and_close)
+            self._call(lambda: self.worker.stop_and_close(keep_open=True))
             return True
         except Exception:
             logging.exception("load_cell_v23: stop failed")
-            # Termination closes the port on the worker. Never wait for a
-            # second request on an unresponsive worker or reuse its session.
+            # shutdown() only sets a stop flag -- the worker thread can only
+            # run once, so a failure here must replace it, or every later
+            # probe in this Klipper session would silently call into a dead
+            # thread forever (the actual mechanism behind needing a full
+            # Klipper restart to "reinitialize the board"). Any exception on
+            # the worker already closes its own BoardLink before _call()
+            # unblocks, so there's no old-thread-still-holds-the-port race;
+            # BoardLink's exclusive=True also means a still-stuck old thread
+            # just makes the new worker's open fail cleanly, not silently.
             self.worker.shutdown()
+            try:
+                self.worker.join(timeout=5.0)
+            except RuntimeError:
+                pass  # never started (e.g. before klippy:ready fired)
+            if self.worker.is_alive():
+                logging.error(
+                    "load_cell_v23: worker thread did not exit; new worker"
+                    " may fail to open the port"
+                )
+            self.worker = BoardWorker(self)
+            self.worker.start()
             return False
 
     def run_probe(self, gcmd):
+        """Thin retry wrapper around _attempt_probe(): a bounded number of
+        transient per-tap failures (bad fit, relief timeout, comms dropout,
+        board open failure) retry from a clean state instead of failing the
+        whole probe/home/accuracy command outright. "No contact within Xmm"
+        gets its own 1-retry cap even when more of the shared budget remains,
+        since a lost Z reference -- not just board/sensor noise -- is a
+        plausible cause, and repeating an identical blind descent from a
+        reference that might be silently wrong is the riskiest failure here
+        to retry at all."""
+        attempt = 0
+        no_contact_attempts = 0
+        while True:
+            try:
+                return self._attempt_probe(gcmd)
+            except _RetryableProbeError as e:
+                if isinstance(e, _NoContactRetryable):
+                    no_contact_attempts += 1
+                    if no_contact_attempts > 1:
+                        raise gcmd.error(str(e))
+                if attempt >= self.probe_retries:
+                    raise gcmd.error(str(e))
+                attempt += 1
+                gcmd.respond_info(
+                    "load_cell_v23: retrying (%d of %d) after: %s"
+                    % (attempt, self.probe_retries, e)
+                )
+
+    def _attempt_probe(self, gcmd):
         toolhead = self.printer.lookup_object("toolhead")
         curtime = self.reactor.monotonic()
         if "z" not in toolhead.get_status(curtime)["homed_axes"]:
@@ -891,33 +1177,36 @@ class V23LoadCell:
             return toolhead.get_position()[2]
 
         start_z = toolhead.get_position()[2]
-        error = None
         try:
             self._start()
             fine_points = self._approach(gcmd, step, start_z)
-        except Exception as e:
-            error = e
-            raise
         finally:
-            # Relieve contact before any serial cleanup. If shutdown has
-            # disabled motion, preserve the original error and still close.
+            # Relieve contact before any serial cleanup. A failed retract
+            # must always propagate -- even over a pending approach/start
+            # error -- rather than being logged and swallowed: otherwise a
+            # later retry would treat an unverified, possibly-wrong position
+            # as its new safe start_z, compounding error across attempts
+            # instead of each attempt starting from a known-safe state.
             try:
                 step(start_z - toolhead.get_position()[2])
             except Exception:
-                if error is None:
-                    raise
                 logging.exception("load_cell_v23: retract after failure failed")
+                raise
             finally:
                 stopped = self._stop()
         if not stopped:
-            raise gcmd.error(
-                "load_cell_v23: board cleanup failed; restart Klipper"
+            # _stop()'s failure path replaces the dead worker (see _stop()),
+            # so the next attempt gets a fresh, working connection instead of
+            # calling into a dead one -- worth retrying, not an immediate
+            # "go restart Klipper" (hardware-observed: a transient "no
+            # ack_prtouch from board" on an otherwise-successful tap).
+            raise _RetryableProbeError(
+                "board cleanup failed (worker replaced)"
             )
         fit = fit_contact(fine_points, self.fit_min_force)
         if fit is None:
-            raise gcmd.error(
-                "load_cell_v23: too few points past contact to fit; lower"
-                " fit_min_force or raise trigger_force"
+            raise _RetryableProbeError(
+                "invalid contact fit; check force readings and step settings"
             )
         z0, stiffness, count, residual = fit
         nearest = max(z for z, f in fine_points if f > self.fit_min_force)
@@ -927,8 +1216,8 @@ class V23LoadCell:
             or not 0.0 <= z0 - nearest <= self.max_extrapolation
             or not start_z - self.max_travel <= z0 <= start_z
         ):
-            raise gcmd.error(
-                "load_cell_v23: unreliable contact fit (stiffness %.1f counts/um,"
+            raise _RetryableProbeError(
+                "unreliable contact fit (stiffness %.1f counts/um,"
                 " residual %.4fmm, extrapolation %.4fmm)"
                 % (stiffness / 1000.0, residual, z0 - nearest)
             )
@@ -937,16 +1226,27 @@ class V23LoadCell:
     def _approach(self, gcmd, step, start_z):
         """Coarse steps to contact, back off, fine steps; return the fine
         (z, force) points."""
-        tare = self._measure()
+        baseline = [self._measure() for _ in range(BASELINE_READINGS)]
+        tare = [statistics.mean(values) for values in zip(*baseline)]
+        noise = statistics.stdev(
+            [self._force(means, tare) for means in baseline]
+        )
+        relieved = max(
+            self.fit_min_force * BACKOFF_RELIEVED_FRACTION, 3.0 * noise
+        )
+        if relieved >= self.fit_min_force:
+            raise _RetryableProbeError(
+                "unloaded noise too high for fit_min_force"
+            )
         fine_points = []
+        fit_count = 0
         z = start_z
         for fine in (False, True):
             size = self.fine_step if fine else self.coarse_step
             while True:
                 if start_z - z + size > self.max_travel + 1.0e-9:
-                    raise gcmd.error(
-                        "load_cell_v23: no contact within %.2fmm"
-                        % (self.max_travel,)
+                    raise _NoContactRetryable(
+                        "no contact within %.2fmm" % (self.max_travel,)
                     )
                 z = step(-size)
                 force = self._force(self._measure(), tare)
@@ -958,7 +1258,8 @@ class V23LoadCell:
                     )
                 if fine:
                     fine_points.append((z, force))
-                if force > self.trigger_force:
+                    fit_count += force > self.fit_min_force
+                if force > self.trigger_force and (not fine or fit_count >= 3):
                     break
             if not fine:
                 # Back off until contact force relieves, then re-tare for
@@ -968,20 +1269,21 @@ class V23LoadCell:
                     nonlocal z
                     z = step(dz)
 
-                relieved = self.fit_min_force * BACKOFF_RELIEVED_FRACTION
                 force = resolve_backoff(
                     lambda: self._force(self._measure(), tare),
                     do_step,
                     size,
                     max(0.0, start_z - z),
                     relieved,
+                    clearance=size + relieved / (self.min_stiffness * 1000.0),
                 )
-                if force > relieved:
-                    raise gcmd.error(
-                        "load_cell_v23: contact force did not relieve backing"
-                        " off to the start height; bed may still be loaded"
+                if abs(force) > relieved:
+                    raise _RetryableProbeError(
+                        "contact force did not relieve backing off to the"
+                        " start height; bed may still be loaded"
                     )
-                tare = self._measure()
+                baseline = [self._measure() for _ in range(BASELINE_READINGS)]
+                tare = [statistics.mean(values) for values in zip(*baseline)]
         return fine_points
 
     cmd_BED_LOAD_CELL_PROBE_help = (
@@ -1062,7 +1364,11 @@ class V23LoadCell:
             while self.reactor.monotonic() < end:
                 forces.append(self._force(self._measure(), tare))
         finally:
-            self._stop()
+            stopped = self._stop()
+        if not stopped:
+            raise gcmd.error(
+                "load_cell_v23: board cleanup failed; restart Klipper"
+            )
         msg = ["load_cell_v23: tare per channel:"]
         msg += ["  ch%d: %d" % (i, t) for i, t in enumerate(tare)]
         msg.append(
