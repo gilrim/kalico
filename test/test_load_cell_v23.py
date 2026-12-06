@@ -1210,9 +1210,13 @@ def test_noisy_unloaded_baseline_aborts_before_motion():
     readings = iter([[0], [0], [5000], [-5000], [0]])
     probe._measure = lambda: next(readings)
     moves = []
-    with pytest.raises(p._RetryableProbeError, match="unloaded noise"):
+    with pytest.raises(p._RetryableProbeError, match="unloaded noise") as error:
         probe._approach(SimpleNamespace(error=RuntimeError), moves.append, 1.0)
     assert not moves
+    # The actual noise value and baseline readings must be in the message:
+    # a bare "too high" with no numbers isn't diagnosable after the fact.
+    assert "noise" in str(error.value) and "counts" in str(error.value)
+    assert "5000" in str(error.value)
 
 
 def test_drain_publishes_ticks_without_waiting_a_fifty_ms_batch(monkeypatch):

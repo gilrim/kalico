@@ -1228,15 +1228,28 @@ class V23LoadCell:
         (z, force) points."""
         baseline = [self._measure() for _ in range(BASELINE_READINGS)]
         tare = [statistics.mean(values) for values in zip(*baseline)]
-        noise = statistics.stdev(
-            [self._force(means, tare) for means in baseline]
-        )
+        baseline_forces = [self._force(means, tare) for means in baseline]
+        noise = statistics.stdev(baseline_forces)
         relieved = max(
             self.fit_min_force * BACKOFF_RELIEVED_FRACTION, 3.0 * noise
+        )
+        # Always logged, not just on failure: a run of near-miss or
+        # borderline noise values over time is the only way to tell a
+        # genuinely elevated noise floor (thermal, vibration, electrical)
+        # from an unlucky 5-sample estimate after the fact.
+        logging.info(
+            "load_cell_v23: baseline forces %s, noise %.0f counts"
+            " (relieved %.0f, fit_min_force %d)",
+            ["%.0f" % f for f in baseline_forces],
+            noise,
+            relieved,
+            self.fit_min_force,
         )
         if relieved >= self.fit_min_force:
             raise _RetryableProbeError(
                 "unloaded noise too high for fit_min_force"
+                " (noise %.0f counts, baseline %s)"
+                % (noise, ["%.0f" % f for f in baseline_forces])
             )
         fine_points = []
         fit_count = 0
